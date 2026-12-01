@@ -233,7 +233,9 @@ const PdfExcel = (() => {
       } else prev = null;
     }
     for (let i = L + 1; i < lines.length; i++) rows.push({ kind: 'free', cells: place(lines[i], colOfStart, nCols) });
-    return { nCols, rows, header, hasTable: true, summary: summaryRows(lines.slice(L + 1)) };
+    // sin títulos en texto: pista para leerlos con OCR (a veces son una imagen)
+    const ocrHint = header ? null : { yFirst: lines[H0].y + lines[H0].size, size: lines[F].size, colOf, lineYs: lines.map((l) => l.y) };
+    return { nCols, rows, header, hasTable: true, summary: summaryRows(lines.slice(L + 1)), ocrHint };
   }
 
   /* ── totales y resumen de la factura (debajo de la tabla) ── */
@@ -400,7 +402,7 @@ const PdfExcel = (() => {
   }
 
   /* ── API: estructura de todo el documento ── */
-  async function extract(pdf, progress) {
+  async function extract(pdf, progress, { ocr = true } = {}) {
     const pages = [];
     for (let i = 1; i <= pdf.numPages; i++) {
       progress((i - 1) / pdf.numPages, `Analizando la página ${i} de ${pdf.numPages}…`);
@@ -408,7 +410,77 @@ const PdfExcel = (() => {
       pages.push(pageStructure(await pageLines(page)));
       page.cleanup();
     }
+    // tablas sin títulos en texto: se leen de la imagen con OCR (una vez; las páginas siguientes iguales la comparten)
+    pages.ocrUsed = false;
+    if (ocr) {
+      const sinTitulos = pages.map((p, i) => (p.hasTable && !p.header && p.ocrHint ? i : -1)).filter((i) => i >= 0);
+      let found = null;
+      for (const i of sinTitulos) {
+        const p = pages[i];
+        if (!found || found.nCols !== p.nCols) {
+          progress(0.95, 'Leyendo los títulos de la tabla (OCR)…');
+          try { found = await ocrHeader(pdf, i + 1, p); } catch (e) { console.warn('OCR de títulos', e); found = null; }
+          if (!found) continue;
+          pages.ocrUsed = true;
+        }
+        if (found && found.nCols === p.nCols) {
+          const header = { kind: 'header', cells: found.cells.slice(), ocr: true };
+          const at = p.rows.findIndex((r) => r.kind !== 'free');
+          p.rows.splice(at < 0 ? p.rows.length : at, 0, header);
+          p.header = header;
+        }
+      }
+      if (ocrWorker) { await ocrWorker.terminate(); ocrWorker = null; }
+    }
     return pages;
+  }
+
+  /* ── títulos dibujados como imagen: OCR solo de la franja de encima de la tabla ── */
+  let ocrWorker = null;
+  async function ocrHeader(pdf, num, p) {
+    const { yFirst, size, colOf, lineYs } = p.ocrHint;
+    const page = await pdf.getPage(num);
+    const scale = 3;
+    const vp = page.getViewport({ scale });
+    page.cleanup();
+    // franja: hasta 160 puntos por encima de la primera fila de la tabla
+    const [, yTopPx] = vp.convertToViewportPoint(0, yFirst + 160);
+    const [, yBotPx] = vp.convertToViewportPoint(0, yFirst + 1);
+    const top = Math.max(0, Math.floor(Math.min(yTopPx, yBotPx)));
+    const bottom = Math.min(Math.floor(vp.height), Math.ceil(Math.max(yTopPx, yBotPx)));
+    if (bottom - top < 10) return null;
+    const { canvas } = await U.render(pdf, num, { scale });
+    const band = document.createElement('canvas');
+    band.width = canvas.width;
+    band.height = bottom - top;
+    band.getContext('2d').drawImage(canvas, 0, top, canvas.width, band.height, 0, 0, canvas.width, band.height);
+    canvas.width = canvas.height = 0;
+    if (!ocrWorker) {
+      await U.loadScript('vendor/tesseract.min.js');
+      ocrWorker = await Tesseract.createWorker('spa', 1);
+    }
+    const { data } = await ocrWorker.recognize(band, {}, { blocks: true });
+    band.width = band.height = 0;
+    let best = null;
+    for (const b of data.blocks || []) for (const par of b.paragraphs) for (const line of par.lines) {
+      const words = line.words.filter((w) => w.confidence >= 45 && /[A-Za-zÁÉÍÓÚÑáéíóúñ]/.test(w.text));
+      if (!words.length) continue;
+      const segs = words.map((w) => {
+        const [x0, y0] = vp.convertToPdfPoint(w.bbox.x0, w.bbox.y0 + top);
+        const [x1, y1] = vp.convertToPdfPoint(w.bbox.x1, w.bbox.y1 + top);
+        return { x0: Math.min(x0, x1), x1: Math.max(x0, x1), y: (y0 + y1) / 2, text: w.text.trim() };
+      });
+      const y = segs.reduce((a, sg) => a + sg.y, 0) / segs.length;
+      if (lineYs.some((ly) => Math.abs(ly - y) < size * 0.8)) continue; // ese texto ya estaba en el PDF
+      const cols = new Set(segs.map(colOf));
+      if (cols.size < Math.max(3, Math.ceil(p.nCols * 0.5))) continue;
+      if (!best || cols.size > best.cols || (cols.size === best.cols && y < best.y)) best = { segs, cols: cols.size, y };
+    }
+    if (!best) return null;
+    const cells = Array(p.nCols).fill(null);
+    for (const sg of best.segs) { const c = Math.min(p.nCols - 1, colOf(sg)); cells[c] = cells[c] ? `${cells[c]} ${sg.text}` : sg.text; }
+    // letras espaciadas («C O N C E P T O») → «CONCEPTO»
+    return { nCols: p.nCols, cells: cells.map((c) => (c && /^(\S ){3,}\S$/.test(c) ? c.replace(/ /g, '') : c)) };
   }
 
   /** Agrupa las páginas en hojas según las opciones y da tipo a cada columna. */

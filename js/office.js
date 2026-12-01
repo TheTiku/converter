@@ -347,7 +347,8 @@ TOOLS.push(
       progress(1, 'Creando el archivo Excel…');
       const blob = await PdfExcel.toXlsx(sheets);
       const rows = sheets.reduce((a, s) => a + s.blocks.reduce((b, k) => b + k.rows.filter((r) => r.kind === 'data').length, 0), 0);
-      return { files: [{ name: `${U.baseName(f.name)}.xlsx`, blob }], message: note || `${rows} fila${rows === 1 ? '' : 's'} de tabla en ${sheets.length} hoja${sheets.length === 1 ? '' : 's'}.` };
+      const ocrNote = pages.ocrUsed ? ' Los títulos de la tabla venían como imagen y se han leído con OCR: revísalos.' : '';
+      return { files: [{ name: `${U.baseName(f.name)}.xlsx`, blob }], message: (note || `${rows} fila${rows === 1 ? '' : 's'} de tabla en ${sheets.length} hoja${sheets.length === 1 ? '' : 's'}.`) + ocrNote };
     },
   },
   {
