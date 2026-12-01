@@ -1,3 +1,7 @@
 .DS_Store
 .claude/
 *.log
+
+# Facturas reales y resultados de prueba: solo en este ordenador
+tests/facturas/
+Pruebas PDF a Excel/
