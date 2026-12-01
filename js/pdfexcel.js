@@ -415,6 +415,16 @@ const PdfExcel = (() => {
   function assemble(pages, { layout, tablesOnly }) {
     const norm = (h) => (h ? h.cells.map((c) => String(c || '').toLowerCase().replace(/\s+/g, ' ').trim()).join('|') : '');
     const tableRows = (p) => p.rows.filter((r) => r.kind !== 'free');
+    // misma cabecera aunque alguna palabra caiga en la columna de al lado (p. ej. «u.v.»):
+    // mismas palabras en total, o casi todas las celdas iguales
+    const cellNorm = (c) => String(c || '').toLowerCase().replace(/\s+/g, ' ').trim();
+    const words = (h) => h.cells.flatMap((c) => cellNorm(c).split(' ').filter(Boolean)).sort().join(' ');
+    const sameHeader = (a, b) => {
+      if (!a || !b) return false;
+      if (norm(a) === norm(b) || words(a) === words(b)) return true;
+      const eq = a.cells.filter((c, i) => cellNorm(c) === cellNorm(b.cells[i])).length;
+      return eq >= Math.max(a.cells.length, b.cells.length) * 0.75;
+    };
     if (layout !== 'one') {
       return pages.map((p, i) => {
         const rows = tablesOnly ? tableRows(p) : p.rows;
@@ -437,7 +447,7 @@ const PdfExcel = (() => {
         const rows = tableRows(p);
         if (!rows.length) continue;
         // misma cabecera (o páginas sin cabecera con las mismas columnas): continúa la misma tabla
-        if (current && current.nCols === p.nCols && (!p.header || norm(current.header) === norm(p.header))) {
+        if (current && current.nCols === p.nCols && (!p.header || sameHeader(current.header, p.header))) {
           current.rows.push(...rows.filter((r) => r.kind !== 'header'));
         } else {
           current = { header: p.header, nCols: p.nCols, rows: rows.slice() };
