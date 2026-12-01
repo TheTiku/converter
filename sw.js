@@ -7,7 +7,7 @@
  *  - Recursos externos (fuentes, motor de OCR, datos de idiomas): se guardan la primera vez que se usan.
  * Al publicar cambios, sube VERSION para renovar las copias guardadas.
  */
-const VERSION = 'converter-v1';
+const VERSION = 'converter-v2';
 const RUNTIME = 'converter-externos';
 const CORE = [
   "./",
@@ -22,11 +22,13 @@ const CORE = [
   "./js/helpers.js",
   "./js/office.js",
   "./js/pdfconv.js",
+  "./js/pdfexcel.js",
   "./js/pptx.js",
   "./js/textlayout.js",
   "./js/tools-extra.js",
   "./js/tools-more.js",
   "./js/tools.js",
+  "./vendor/exceljs.min.js",
   "./vendor/fontkit.umd.min.js",
   "./vendor/html2canvas.min.js",
   "./vendor/jszip.min.js",
