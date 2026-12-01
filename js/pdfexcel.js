@@ -95,7 +95,7 @@ const PdfExcel = (() => {
       const xs = lines.flatMap((l) => l.segs.map((s) => s.x0)).sort((a, b) => a - b);
       for (const x of xs) { const c = cols[cols.length - 1]; if (c && x - c.x0 < 14) c.x1 = Math.max(c.x1, x); else cols.push({ x0: x, x1: x }); }
       const colOf = (s) => { let k = 0; cols.forEach((c, j) => { if (c.x0 <= s.x0 + 4) k = j; }); return k; };
-      return { nCols: Math.max(1, cols.length), rows: lines.map((l) => ({ kind: 'free', cells: place(l, colOf, Math.max(1, cols.length)) })), header: null };
+      return { nCols: Math.max(1, cols.length), rows: lines.map((l) => ({ kind: 'free', cells: place(l, colOf, Math.max(1, cols.length)) })), header: null, hasTable: false, summary: summaryRows(lines) };
     }
     const F = dataIdx[0], L = dataIdx[dataIdx.length - 1];
     const dataLines = dataIdx.map((i) => lines[i]);
@@ -199,7 +199,9 @@ const PdfExcel = (() => {
         const dNext = n <= L ? l.y - lines[n].y : Infinity;
         const dPrev = prev ? prev.y - l.y : Infinity;
         if (dNext <= Math.max(l.size, lines[n] ? lines[n].size : 0) * 1.9 && dNext < dPrev * 0.8
-            && lines.slice(i + 1, n).every((m) => !m.hasNum && m.segs.length <= 2)) { pending.push(l); continue; }
+            && lines.slice(i + 1, n).every((m) => !m.hasNum && m.segs.length <= 2)
+            // a la izquierda de donde empieza la fila es un título de grupo («KEFIR S/C»), no parte de ella
+            && firstCol >= colOf(lines[n].segs[0])) { pending.push(l); continue; }
       }
       if (!isData && prev && close && firstCol > 0) {
         // continuación de la fila anterior (descripción en varias líneas, SKU, lote, unidades…)
@@ -231,8 +233,110 @@ const PdfExcel = (() => {
       } else prev = null;
     }
     for (let i = L + 1; i < lines.length; i++) rows.push({ kind: 'free', cells: place(lines[i], colOfStart, nCols) });
-    return { nCols, rows, header };
+    return { nCols, rows, header, hasTable: true, summary: summaryRows(lines.slice(L + 1)) };
   }
+
+  /* ── totales y resumen de la factura (debajo de la tabla) ── */
+  // pies de página, datos registrales, teléfonos… no son totales
+  const NOISE = /p[áa]g(ina)?\b|\bpage\b|iban|swift|\bbic\b|tel[ée]?f|\btel\.|\bfax|m[óo]vil|mobil|c\.?i\.?f\b|n\.?i\.?f\b|registr|\breg\.|\bhoja\b|\btomo\b|folio|inscr|www\.|@|sitz|amtsgericht|steuer|handelsreg|lopd|protecci[óo]n de datos/i;
+  function summaryRows(lines) {
+    const out = [];
+    const numOf = (t) => { const p = parseCell(t); return p && typeof p.v === 'number' ? p : null; };
+    const isTextLine = (l) => l.segs.every((sg) => !numOf(sg.text) && /[a-záéíóúñ%]/i.test(sg.text)) && !l.segs.some((sg) => NOISE.test(sg.text));
+    // títulos de una cuadrícula de totales: las líneas de texto seguidas justo encima
+    const headerAbove = (i) => {
+      const hs = [];
+      for (let k = i - 1; k >= 0 && hs.length < 6; k--) {
+        const below = hs.length ? hs[0] : lines[i];
+        if (lines[k].y - below.y > Math.max(lines[k].size, below.size) * (hs.length ? 1.8 : 2.6)) break;
+        if (!isTextLine(lines[k])) break;
+        hs.unshift(lines[k]);
+      }
+      return hs;
+    };
+    // título de un número: lo que tiene encima en cada línea de títulos (y, por arriba, el título que agrupa)
+    const labelFor = (hs, n) => {
+      const parts = Array(hs.length).fill(null);
+      let top = hs.length;
+      hs.forEach((h, j) => {
+        const hit = h.segs.filter((sg) => Math.min(n.x1 + 4, sg.x1) - Math.max(n.x0 - 4, sg.x0) > 0);
+        if (hit.length) { parts[j] = hit.map((sg) => sg.text).join(' '); top = Math.min(top, j); }
+      });
+      if (top === hs.length) return '';
+      const cx = (n.x0 + n.x1) / 2;
+      for (let j = 0; j < top; j++) {
+        const near = hs[j].segs.map((sg) => ({ sg, d: Math.abs((sg.x0 + sg.x1) / 2 - cx) })).sort((p, q) => p.d - q.d)[0];
+        if (near && near.d < 45) parts[j] = near.sg.text;
+      }
+      return parts.filter(Boolean).join(' ');
+    };
+    let grid = null;
+    for (let i = 0; i < lines.length; i++) {
+      const l = lines[i];
+      if (l.segs.some((sg) => NOISE.test(sg.text))) { grid = null; continue; }
+      const nums = l.segs.filter((sg) => numOf(sg.text));
+      if (!nums.length) { if (!isTextLine(l)) grid = null; continue; }
+      const texts = l.segs.filter((sg) => !numOf(sg.text) && /[a-záéíóúñ]/i.test(sg.text));
+      // ¿sigue la cuadrícula de la línea anterior?
+      if (grid && grid.last.y - l.y <= Math.max(grid.last.size, l.size) * 2.2 && nums.length >= 1 && texts.length <= 1) {
+        grid.rows.push(l); grid.last = l; continue;
+      }
+      grid = null;
+      const hs = headerAbove(i);
+      const labelled = hs.length ? nums.filter((n) => labelFor(hs, n)).length : 0;
+      // número con su título a la izquierda («TOTAL FACTURA: 4.536,21»)
+      const left = (n) => { const t = texts.filter((sg) => sg.x1 <= n.x0 + 1 && n.x0 - sg.x1 < 150); return t.length ? t[t.length - 1].text : ''; };
+      if (nums.length === 1 && left(nums[0])) { out.push({ kind: 'sum', cells: [left(nums[0]), nums[0].text] }); continue; }
+      if (hs.length && labelled >= Math.max(1, nums.length / 2)) {
+        grid = { hs, rows: [l], last: l };
+        out.push({ kind: 'grid', grid });
+        continue;
+      }
+      if (nums.length >= 3) { out.push({ kind: 'sumrow', cells: [texts.map((t) => t.text).join(' '), ...nums.map((n) => n.text)] }); continue; }
+      for (const n of nums) if (left(n)) out.push({ kind: 'sum', cells: [left(n), n.text] });
+    }
+    // cada cuadrícula: una fila de títulos y una fila por línea de valores
+    const rows = [];
+    for (const r of out) {
+      if (r.kind !== 'grid') { rows.push(r); continue; }
+      const { hs, rows: gl } = r.grid;
+      const cols = [];
+      for (const l of gl) for (const sg of l.segs) {
+        const c = cols.find((k) => Math.min(sg.x1, k.x1) - Math.max(sg.x0, k.x0) > -2);
+        if (c) { c.x0 = Math.min(c.x0, sg.x0); c.x1 = Math.max(c.x1, sg.x1); } else cols.push({ x0: sg.x0, x1: sg.x1 });
+      }
+      cols.sort((p, q) => p.x0 - q.x0);
+      const labels = cols.map((k) => labelFor(hs, k));
+      if (gl.length === 1 && cols.length === 1) { if (labels[0]) rows.push({ kind: 'sum', cells: [labels[0], gl[0].segs[0].text] }); continue; }
+      rows.push({ kind: 'sumhead', cells: labels });
+      for (const l of gl) {
+        const cells = Array(cols.length).fill(null);
+        for (const sg of l.segs) { const j = cols.findIndex((k) => Math.min(sg.x1, k.x1) - Math.max(sg.x0, k.x0) > -2); cells[j] = cells[j] ? `${cells[j]} ${sg.text}` : sg.text; }
+        rows.push({ kind: 'sumrow', cells });
+      }
+    }
+    return rows;
+  }
+  function summaryBlock(rows) {
+    // sin repetir (facturas con el pie copiado en varias páginas)
+    const seen = new Set();
+    rows = rows.filter((r) => { const k = r.kind + r.cells.join('|'); if (seen.has(k)) return false; seen.add(k); return true; });
+    const width = Math.max(2, ...rows.map((r) => r.cells.length));
+    const out = [{ kind: 'header', cells: [{ v: 'Resumen', text: 'Resumen' }, ...Array(width - 1).fill(null)] }];
+    for (const r of rows) {
+      out.push({ kind: r.kind, cells: Array.from({ length: width }, (_, c) => {
+        const t = r.cells[c];
+        if (t == null || String(t).trim() === '') return null;
+        if (r.kind === 'sumhead' || (r.kind === 'sum' && c === 0)) return { v: t, text: t };
+        const p = parseCell(t);
+        if (p && typeof p.v === 'number') return { v: p.v, z: p.z || (Number.isInteger(p.v) ? undefined : '#,##0.00'), text: t };
+        if (p && p.v instanceof Date) return p;
+        return { v: t, text: t };
+      }) });
+    }
+    return { rows: out, meta: Array.from({ length: width }, (_, c) => ({ kind: 'text', align: c ? 'right' : 'left' })), summary: true };
+  }
+
 
   function place(line, colOf, nCols) {
     const cells = Array(nCols).fill(null);
@@ -314,8 +418,16 @@ const PdfExcel = (() => {
     if (layout !== 'one') {
       return pages.map((p, i) => {
         const rows = tablesOnly ? tableRows(p) : p.rows;
-        return { name: `Página ${i + 1}`, blocks: [typeBlock(rows, p.nCols)], nCols: p.nCols };
+        const blocks = [typeBlock(rows, p.nCols)];
+        if (tablesOnly && p.hasTable && p.summary.length) blocks.push(summaryBlock(p.summary));
+        return { name: `Página ${i + 1}`, blocks, nCols: p.nCols };
       }).filter((s) => s.blocks[0].rows.length);
+    }
+    // resumen: lo que hay debajo de la última tabla y en las páginas sin tabla que la siguen
+    let summary = [];
+    let seenTable = false;
+    for (const p of pages) {
+      if (p.hasTable) { summary = p.summary.slice(); seenTable = true; } else if (seenTable) summary.push(...p.summary);
     }
     // una sola hoja: si las tablas de las páginas tienen la misma cabecera, se unen en una sola tabla
     const blocks = [];
@@ -341,7 +453,9 @@ const PdfExcel = (() => {
     for (const b of blocks) if (!sharedMeta[b.nCols]) {
       sharedMeta[b.nCols] = typeBlock(blocks.filter((o) => o.nCols === b.nCols).flatMap((o) => o.rows), b.nCols).meta;
     }
-    return [{ name: tablesOnly ? 'Tabla' : 'PDF', blocks: blocks.map((b) => typeBlock(b.rows, b.nCols, sharedMeta[b.nCols])), nCols }];
+    const typed = blocks.map((b) => typeBlock(b.rows, b.nCols, sharedMeta[b.nCols]));
+    if (tablesOnly && typed.length && summary.length) typed.push(summaryBlock(summary));
+    return [{ name: tablesOnly ? 'Tabla' : 'PDF', blocks: typed, nCols: Math.max(nCols, ...typed.map((b) => b.meta.length)) }];
   }
 
   /* ── 6. escribir el Excel con formato ── */
@@ -368,7 +482,7 @@ const PdfExcel = (() => {
         for (const row of b.rows) {
           const xr = ws.getRow(r);
           const inTable = row.kind !== 'free';
-          if (row.kind === 'header') { headerCount++; if (!freezeAt) freezeAt = r; }
+          if (row.kind === 'header' && !b.summary) { headerCount++; if (!freezeAt) freezeAt = r; }
           for (let c = 0; c < (inTable ? width : row.cells.length); c++) {
             const cellData = row.cells[c];
             const cell = xr.getCell(c + 1);
@@ -376,7 +490,7 @@ const PdfExcel = (() => {
               cell.value = cellData.v;
               if (cellData.z) cell.numFmt = cellData.z;
               const w = Math.min(row.kind === 'free' ? 30 : 50, cellData.text.length + 2);
-              if (row.kind !== 'free' || cellData.text.length < 30) widths[c] = Math.max(widths[c], row.kind === 'header' ? Math.min(w, 22) : w);
+              if (row.kind !== 'free' || cellData.text.length < 30) widths[c] = Math.max(widths[c], row.kind === 'header' || row.kind === 'sumhead' ? Math.min(w, 22) : row.kind === 'sum' ? Math.min(w, 30) : w);
             }
             if (!inTable) continue;
             cell.border = border;
@@ -384,6 +498,16 @@ const PdfExcel = (() => {
               cell.font = { bold: true };
               cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFD9D9D9' } };
               cell.alignment = { horizontal: 'center', vertical: 'middle', wrapText: true };
+            } else if (row.kind === 'sum') {
+              if (c === 0) cell.font = { bold: true };
+              cell.alignment = { horizontal: c === 0 ? 'left' : 'right', vertical: 'middle' };
+            } else if (row.kind === 'sumhead') {
+              cell.font = { bold: true };
+              cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF2F2F2' } };
+              cell.alignment = { horizontal: 'center', vertical: 'middle', wrapText: true };
+            } else if (row.kind === 'sumrow') {
+              const v = cellData && cellData.v;
+              cell.alignment = { horizontal: typeof v === 'number' ? 'right' : v instanceof Date ? 'center' : 'left', vertical: 'middle' };
             } else if (row.kind === 'section') {
               cell.font = { bold: true };
               if (c === 0 || cellData) cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFBDD7EE' } };
