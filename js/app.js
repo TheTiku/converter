@@ -671,7 +671,8 @@
       openTool(t);
     });
     // descarga automática solo si el usuario sigue en la herramienta
-    if (S === session) dl();
+    // (salvo las herramientas que enseñan antes una vista previa del resultado)
+    if (S === session && res.autoDownload !== false) dl();
     requestPersistence();
   }
 

@@ -315,40 +315,81 @@ TOOLS.push(
   },
   {
     id: 'pdf-a-excel', name: 'PDF a Excel', cat: 'convertir', icon: 'excel', color: '#185c37',
-    desc: 'Extrae las tablas y datos de un PDF a una hoja de Excel.',
-    accept: 'pdf', multiple: false, mode: 'files', action: 'Convertir a Excel',
+    desc: 'Extrae las tablas y datos de un PDF a una hoja de Excel. Con varias facturas, crea además un resumen con todas.',
+    accept: 'pdf', multiple: true, mode: 'files', action: 'Convertir a Excel',
     options: () => `
       <div class="field"><label class="lbl">Qué incluir</label>
-        ${choice('content', 'tables', 'Solo las tablas', 'Las líneas de productos, sin direcciones ni textos de la factura', true)}
+        ${choice('content', 'tables', 'Solo las tablas', 'Las líneas de productos y los totales, sin direcciones ni textos de la factura', true)}
         ${choice('content', 'all', 'Todo el texto', 'Las tablas y también el resto de la página')}
       </div>
       <div class="field"><label class="lbl">Organización</label>
         ${choice('layout', 'one', 'Todo en una sola hoja', 'Las tablas iguales de todas las páginas se unen en una', true)}
         ${choice('layout', 'pages', 'Una hoja por página', '')}
       </div>
-      <small class="note">Cada columna tiene un solo formato y alineación: importes y cantidades a la derecha, códigos centrados y descripciones a la izquierda. Los números, importes, porcentajes y fechas son valores reales de Excel. Para PDF escaneados, usa antes OCR.</small>`,
+      <small class="note">Puedes añadir varias facturas a la vez: el Excel tendrá una hoja «Facturas» con el proveedor, el nº, la fecha, la base, el IVA y el total de cada una (y si cuadran), y después una hoja por factura. Cada columna tiene un solo formato y alineación. Para PDF escaneados, usa antes OCR.</small>`,
     async run({ files, opts, progress }) {
-      const f = files[0].file;
-      const pdf = await U.pdfJs(await U.bytes(f));
-      let pages;
-      try {
-        pages = await PdfExcel.extract(pdf, progress);
-      } finally {
-        pdf.destroy();
+      const tablesOnly = opts.content !== 'all';
+      const many = files.length > 1;
+      // hojas de un PDF; si «solo las tablas» no encuentra ninguna, se incluye todo el texto
+      const sheetsOf = (pages) => {
+        let sh = PdfExcel.assemble(pages, { layout: opts.layout, tablesOnly });
+        if (!sh.length || !sh.some((s) => s.blocks.some((b) => b.rows.length))) {
+          sh = PdfExcel.assemble(pages, { layout: opts.layout, tablesOnly: false });
+          sh.noTables = true;
+        }
+        return sh;
+      };
+      const items = [];
+      const skipped = [];
+      for (let i = 0; i < files.length; i++) {
+        const f = files[i].file;
+        const pdf = await U.pdfJs(await U.bytes(f));
+        let pages;
+        try {
+          pages = await PdfExcel.extract(pdf, (frac, text) => progress((i + frac) / files.length, many ? `${f.name} (${i + 1} de ${files.length}): ${text}` : text), { supplier: many });
+        } finally {
+          pdf.destroy();
+        }
+        if (!pages.some((p) => p.rows.length)) {
+          if (!many) throw new Error('Este PDF no contiene texto (¿es escaneado? Prueba antes con OCR).');
+          skipped.push(f.name);
+          continue;
+        }
+        items.push({ name: f.name, pages });
       }
-      if (!pages.some((p) => p.rows.length)) throw new Error('Este PDF no contiene texto (¿es escaneado? Prueba antes con OCR).');
-      let sheets = PdfExcel.assemble(pages, { layout: opts.layout, tablesOnly: opts.content !== 'all' });
-      // si «solo las tablas» no encuentra ninguna, se incluye todo el texto
-      let note = '';
-      if (!sheets.length || !sheets.some((s) => s.blocks.some((b) => b.rows.length))) {
-        sheets = PdfExcel.assemble(pages, { layout: opts.layout, tablesOnly: false });
-        note = 'No se ha encontrado ninguna tabla, así que se ha incluido todo el texto.';
-      }
+      if (!items.length) throw new Error('Ninguno de estos PDF contiene texto (¿son escaneados? Prueba antes con OCR).');
       progress(1, 'Creando el archivo Excel…');
+
+      let sheets;
+      const notes = [];
+      if (many) {
+        sheets = [PdfExcel.invoiceSheet(items)];
+        for (const it of items) {
+          const base = U.baseName(it.name);
+          const sh = sheetsOf(it.pages);
+          sh.forEach((s) => { s.name = sh.length > 1 ? `${base} · ${s.name}` : base; });
+          sheets.push(...sh);
+        }
+        const bad = sheets[0].blocks[0].rows.filter((r) => r.kind === 'data' && !/^OK$/.test(r.cells[8]?.v || '')).length;
+        notes.push(`${items.length} facturas: una hoja «Facturas» con el resumen de todas y una hoja por factura.`);
+        if (bad) notes.push(`Revisa ${bad === 1 ? '1 factura marcada' : `${bad} facturas marcadas`} en la columna «Comprobación».`);
+        if (skipped.length) notes.push(`Sin texto (escaneados), no incluidos: ${skipped.join(', ')}.`);
+      } else {
+        sheets = sheetsOf(items[0].pages);
+        const rows = sheets.reduce((a, s) => a + s.blocks.reduce((b, k) => b + k.rows.filter((r) => r.kind === 'data').length, 0), 0);
+        notes.push(sheets.noTables ? 'No se ha encontrado ninguna tabla, así que se ha incluido todo el texto.'
+          : `${rows} fila${rows === 1 ? '' : 's'} de tabla en ${sheets.length} hoja${sheets.length === 1 ? '' : 's'}.`);
+      }
+      if (items.some((it) => it.pages.ocrUsed)) notes.push('Algunos títulos venían como imagen y se han leído con OCR: revísalos.');
       const blob = await PdfExcel.toXlsx(sheets);
-      const rows = sheets.reduce((a, s) => a + s.blocks.reduce((b, k) => b + k.rows.filter((r) => r.kind === 'data').length, 0), 0);
-      const ocrNote = pages.ocrUsed ? ' Los títulos de la tabla venían como imagen y se han leído con OCR: revísalos.' : '';
-      return { files: [{ name: `${U.baseName(f.name)}.xlsx`, blob }], message: (note || `${rows} fila${rows === 1 ? '' : 's'} de tabla en ${sheets.length} hoja${sheets.length === 1 ? '' : 's'}.`) + ocrNote };
+      const name = many ? 'Facturas.xlsx' : `${U.baseName(items[0].name)}.xlsx`;
+      return {
+        files: [{ name, blob }],
+        message: notes.join(' '),
+        // vista previa de la primera hoja; se descarga con el botón, después de verla
+        html: PdfExcel.previewHtml(sheets),
+        autoDownload: false,
+      };
     },
   },
   {
