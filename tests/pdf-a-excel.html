@@ -1,0 +1,156 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<title>Pruebas · PDF a Excel</title>
+<style>
+  body { font: 14px/1.5 system-ui, sans-serif; margin: 24px; color: #222; }
+  h1 { font-size: 20px; }
+  .ok { color: #1a7f37; } .ko { color: #c62828; } .muted { color: #777; }
+  pre { background: #f6f6f8; padding: 8px 12px; border-radius: 6px; white-space: pre-wrap; font-size: 12px; }
+  button { font: inherit; padding: 6px 14px; margin-right: 8px; }
+</style>
+</head>
+<body>
+<h1>Pruebas de «PDF a Excel»</h1>
+<p class="muted">Convierte cada PDF de <code>tests/facturas/</code> y compara el resultado con <code>tests/facturas/esperado.json</code>.
+  Esa carpeta es solo local: tiene facturas reales y no se sube nunca a GitHub.</p>
+<p><button id="run">Volver a probar</button><button id="save" disabled>Guardar este resultado como el esperado</button></p>
+<div id="out">Cargando…</div>
+<script>
+'use strict';
+/* Carga los scripts de la app (los mismos que index.html, sin la interfaz) sin caché. */
+const T0 = Date.now();
+async function loadApp() {
+  const html = await (await fetch('../index.html', { cache: 'no-store' })).text();
+  const srcs = [...html.matchAll(/<script src="([^"]+)"/g)].map((m) => m[1]).filter((s) => !/app\.js$/.test(s));
+  for (const src of srcs) {
+    await new Promise((ok, ko) => {
+      const s = document.createElement('script');
+      s.src = `../${src}?t=${T0}`;
+      s.onload = ok; s.onerror = () => ko(new Error('No se pudo cargar ' + src));
+      document.head.append(s);
+    });
+  }
+}
+// U.loadScript carga rutas relativas a la app
+const fixLoad = () => {
+  const orig = U.loadScript;
+  U.loadScript = (src) => orig(/^(https?:|\.\.\/)/.test(src) ? src : '../' + src);
+  pdfjsLib.GlobalWorkerOptions.workerSrc = '../vendor/pdf.worker.min.js';
+};
+
+/* Resumen comparable del resultado de un PDF: tipo y valor de cada celda, y formato de cada columna. */
+const cellKey = (c) => (c == null ? '' : c.v instanceof Date ? 'D:' + c.v.toISOString().slice(0, 10)
+  : typeof c.v === 'number' ? 'N:' + c.v + (c.z ? '@' + c.z : '') : 'T:' + c.v);
+const sheetsKey = (sheets) => sheets.map((s) => ({
+  name: s.name,
+  blocks: s.blocks.map((b) => ({
+    summary: !!b.summary,
+    meta: b.meta.map((m) => `${m.kind}/${m.align}/${m.z || ''}`),
+    rows: b.rows.map((r) => [r.kind, ...r.cells.map(cellKey)].join(' | ')),
+  })),
+}));
+
+/* Reglas que se deben cumplir siempre, haya o no resultado esperado. */
+function invariants(sheets) {
+  const errs = [];
+  for (const s of sheets) for (const b of s.blocks) {
+    if (b.summary) continue;
+    b.meta.forEach((m, c) => {
+      const kinds = new Set();
+      for (const r of b.rows) {
+        if (!['data', 'text'].includes(r.kind)) continue;
+        const v = r.cells[c]?.v;
+        if (v == null || v === '') continue;
+        kinds.add(typeof v === 'number' ? 'n' + (r.cells[c].z || '') : v instanceof Date ? 'd' : 't');
+      }
+      if (kinds.size > 1) errs.push(`${s.name}: la columna ${c + 1} mezcla ${[...kinds].join(', ')}`);
+    });
+  }
+  return errs;
+}
+
+async function listPdfs() {
+  const html = await (await fetch('facturas/', { cache: 'no-store' })).text();
+  return [...html.matchAll(/href="([^"]+\.pdf)"/gi)].map((m) => decodeURIComponent(m[1])).sort();
+}
+
+async function convert(name) {
+  const bytes = new Uint8Array(await (await fetch('facturas/' + encodeURIComponent(name), { cache: 'no-store' })).arrayBuffer());
+  const pdf = await U.pdfJs(bytes);
+  try {
+    const pages = await PdfExcel.extract(pdf, () => {}, { supplier: true });
+    return { pages, sheets: PdfExcel.assemble(pages, { layout: 'one', tablesOnly: true }) };
+  } finally { pdf.destroy(); }
+}
+
+function diff(a, b) {
+  const A = JSON.stringify(a, null, 1).split('\n'), B = JSON.stringify(b, null, 1).split('\n');
+  const out = [];
+  for (let i = 0; i < Math.max(A.length, B.length) && out.length < 8; i++) if (A[i] !== B[i]) out.push(`línea ${i + 1}\n  esperado: ${A[i] ?? '—'}\n  ahora:    ${B[i] ?? '—'}`);
+  return out;
+}
+
+let current = null;
+async function run() {
+  const out = document.getElementById('out');
+  out.innerHTML = 'Probando…';
+  const files = await listPdfs();
+  if (!files.length) { out.innerHTML = '<p class="ko">No hay PDF en tests/facturas/.</p>'; return; }
+  let expected = {};
+  try { expected = await (await fetch('facturas/esperado.json', { cache: 'no-store' })).json(); } catch { /* aún no hay */ }
+  current = {};
+  const html = [];
+  let fails = 0;
+  const all = [];
+  for (const f of files) {
+    const t = performance.now();
+    let line;
+    try {
+      const { pages, sheets } = await convert(f);
+      all.push({ name: f, pages });
+      const key = sheetsKey(sheets);
+      current[f] = key;
+      const inv = invariants(sheets);
+      const d = expected[f] ? diff(expected[f], key) : null;
+      const rows = sheets.reduce((n, s) => n + s.blocks.reduce((m, b) => m + b.rows.filter((r) => r.kind === 'data').length, 0), 0);
+      const ok = !inv.length && (!d || !d.length);
+      if (!ok) fails++;
+      line = `<p class="${ok ? 'ok' : 'ko'}">${ok ? '✓' : '✗'} <b>${f}</b> <span class="muted">· ${rows} filas · ${((performance.now() - t) / 1000).toFixed(1)} s${expected[f] ? '' : ' · sin resultado esperado'}</span></p>`
+        + (inv.length ? `<pre>${inv.join('\n')}</pre>` : '') + (d && d.length ? `<pre>Cambia respecto a lo esperado:\n${d.join('\n')}</pre>` : '');
+    } catch (e) {
+      fails++;
+      line = `<p class="ko">✗ <b>${f}</b>: ${e.message}</p>`;
+    }
+    html.push(line);
+    out.innerHTML = html.join('');
+  }
+  // varias facturas a la vez (hoja «Facturas»)
+  if (PdfExcel.invoiceTable && all.length > 1) {
+    const rows = PdfExcel.invoiceTable(all);
+    const key = rows.map((r) => r.map((c) => (c == null ? '' : c instanceof Date ? c.toISOString().slice(0, 10) : String(c))).join(' | '));
+    current['__lote__'] = key;
+    const d = expected['__lote__'] ? diff(expected['__lote__'], key) : null;
+    const ok = !d || !d.length;
+    if (!ok) fails++;
+    html.push(`<p class="${ok ? 'ok' : 'ko'}">${ok ? '✓' : '✗'} <b>Hoja «Facturas» con todas a la vez</b>${expected['__lote__'] ? '' : ' <span class="muted">· sin resultado esperado</span>'}</p><pre>${key.join('\n')}</pre>`
+      + (d && d.length ? `<pre>Cambia respecto a lo esperado:\n${d.join('\n')}</pre>` : ''));
+  }
+  html.unshift(`<h2 class="${fails ? 'ko' : 'ok'}">${fails ? `${fails} con fallos o cambios` : 'Todo correcto'}</h2>`);
+  out.innerHTML = html.join('');
+  document.getElementById('save').disabled = false;
+  window.__result = { fails, current };
+}
+
+document.getElementById('run').onclick = run;
+document.getElementById('save').onclick = () => {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([JSON.stringify(current, null, 1)], { type: 'application/json' }));
+  a.download = 'esperado.json';
+  a.click();
+};
+loadApp().then(fixLoad).then(run).catch((e) => { document.getElementById('out').innerHTML = `<p class="ko">${e.message}</p>`; });
+</script>
+</body>
+</html>
