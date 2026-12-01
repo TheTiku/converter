@@ -421,3 +421,18 @@ body.dragging .drop-overlay { display: grid; }
   font-size: 15px; display: flex; gap: 10px; align-items: center; flex-wrap: wrap; justify-content: center;
 }
 .topnav { align-items: center; }
+
+/* vista previa de PDF a Excel: mismo aspecto que la hoja */
+.xl-tabs { margin: 0 0 10px; font-size: 13px; color: var(--muted, #666); display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.xl-tabs span { border: 1px solid #d0d0d8; border-radius: 6px; padding: 2px 8px; background: #fafafa; max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.xl-tabs span.on { background: #e8f3ec; border-color: #185c37; color: #185c37; font-weight: 600; }
+.preview:has(.xl) { max-width: 1160px; }
+.xl-wrap { overflow: auto; }
+.xl { border-collapse: collapse; font: 12px/1.35 Calibri, "Segoe UI", Arial, sans-serif; color: #222; }
+.xl td { border: 1px solid #bfbfbf; padding: 3px 7px; white-space: nowrap; max-width: 320px; overflow: hidden; text-overflow: ellipsis; }
+.xl tr.h td { background: #d9d9d9; font-weight: 700; white-space: normal; vertical-align: middle; }
+.xl tr.sec td { background: #bdd7ee; font-weight: 700; }
+.xl tr.sh td { background: #f2f2f2; font-weight: 700; white-space: normal; }
+.xl tr.free td, .xl tr.gap td { border: none; }
+.xl tr.gap td { height: 14px; padding: 0; }
+.xl tr.more td { border: none; color: #888; font-style: italic; padding-top: 6px; }
