@@ -218,6 +218,8 @@ function parseCell(text) {
   const pct = /%\s*$/.test(t);
   // códigos con ceros a la izquierda, teléfonos, IBAN… se quedan como texto
   if (!cur && !pct && ((/^0\d/.test(t) && !/[.,]/.test(t)) || /\d\s+\d/.test(t))) return { v: t, text: t };
+  // EAN, referencias largas y teléfonos internacionales: texto (si no, Excel los muestra como 5,6E+12)
+  if (!cur && !pct && (/^\d{10,}$/.test(t) || /^\+\d{7,}$/.test(t))) return { v: t, text: t };
   let n = t.replace(/€|\bEUR\b|\$|\bUSD\b|£|\bGBP\b|%/g, '').replace(/[\s  ]/g, '');
   let neg = false;
   if (/^\(.*\)$/.test(n)) { neg = true; n = n.slice(1, -1); }
@@ -248,106 +250,6 @@ function parseCell(text) {
   if (cur === '€') return { v, z: `${numFmt} "€"`, text: t };
   if (cur) return { v, z: `"${cur}"${numFmt}`, text: t };
   return { v, z: decimals || thousands ? numFmt : undefined, text: t };
-}
-
-/** Extrae las tablas de cada página. Devuelve [{name, rows: [[{v, z, text}]]}] */
-async function pdfTables(pdf, progress) {
-  const sheets = [];
-  for (let i = 1; i <= pdf.numPages; i++) {
-    progress((i - 1) / pdf.numPages, `Buscando tablas en la página ${i}…`);
-    const tc = await (await pdf.getPage(i)).getTextContent();
-    const items = tc.items.filter((it) => it.str && it.str.trim()).map((it) => ({
-      x: it.transform[4], y: it.transform[5], w: it.width, s: it.str, size: Math.hypot(it.transform[2], it.transform[3]) || 10,
-    }));
-    // 1) filas por línea base
-    items.sort((a, b) => b.y - a.y || a.x - b.x);
-    const lines = [];
-    for (const it of items) {
-      const r = lines[lines.length - 1];
-      if (r && Math.abs(r.y - it.y) <= Math.max(2, Math.min(r.size, it.size) * 0.4)) { r.items.push(it); r.size = Math.max(r.size, it.size); }
-      else lines.push({ y: it.y, size: it.size, items: [it] });
-    }
-    // 2) celdas: fragmentos muy próximos forman una celda
-    for (const r of lines) {
-      r.items.sort((a, b) => a.x - b.x);
-      const cells = [];
-      for (const it of r.items) {
-        const last = cells[cells.length - 1];
-        const gap = last ? it.x - last.x1 : 0;
-        if (last && gap < it.size * 0.8) {
-          last.text += (gap > it.size * 0.15 && !/\s$/.test(last.text) ? ' ' : '') + it.s;
-          last.x1 = Math.max(last.x1, it.x + it.w);
-        } else cells.push({ x0: it.x, x1: it.x + it.w, text: it.s });
-      }
-      r.cells = cells;
-    }
-    // 3) columnas: zonas horizontales ocupadas por muchas filas con varias celdas
-    const multi = lines.filter((r) => r.cells.length >= 2);
-    const counts = {};
-    multi.forEach((r) => { counts[r.cells.length] = (counts[r.cells.length] || 0) + 1; });
-    const mode = +(Object.entries(counts).sort((a, b) => b[1] - a[1] || b[0] - a[0])[0]?.[0] || 0);
-    const tableRows = multi.filter((r) => r.cells.length >= Math.max(2, mode - 1));
-    let cols = [];
-    if (tableRows.length >= 2) {
-      const minX = Math.floor(Math.min(...tableRows.flatMap((r) => r.cells.map((c) => c.x0))));
-      const maxX = Math.ceil(Math.max(...tableRows.flatMap((r) => r.cells.map((c) => c.x1))));
-      const cover = new Uint16Array(maxX - minX + 2);
-      for (const r of tableRows) for (const c of r.cells) for (let x = Math.floor(c.x0); x <= Math.ceil(c.x1); x++) cover[x - minX]++;
-      const need = Math.max(1, Math.ceil(tableRows.length * 0.2));
-      let start = -1;
-      for (let x = 0; x <= cover.length; x++) {
-        const on = x < cover.length && cover[x] >= need;
-        if (on && start < 0) start = x;
-        if (!on && start >= 0) { cols.push({ x0: start + minX, x1: x - 1 + minX }); start = -1; }
-      }
-      // huecos muy pequeños no separan columnas
-      cols = cols.reduce((acc, c) => { const l = acc[acc.length - 1]; if (l && c.x0 - l.x1 < 4) l.x1 = c.x1; else acc.push(c); return acc; }, []);
-    }
-    if (cols.length < 2) {
-      // sin estructura de tabla: una columna por cada inicio de texto distinto
-      const xs = lines.flatMap((r) => r.cells.map((c) => c.x0)).sort((a, b) => a - b);
-      for (const x of xs) { const l = cols[cols.length - 1]; if (l && x - l.x0 < 12) l.x1 = Math.max(l.x1, x); else cols.push({ x0: x, x1: x }); }
-    }
-    const colOf = (c) => {
-      let best = -1, bestOv = 0;
-      cols.forEach((k, j) => { const ov = Math.min(c.x1, k.x1) - Math.max(c.x0, k.x0); if (ov > bestOv) { bestOv = ov; best = j; } });
-      if (best >= 0) return best;
-      let d = Infinity;
-      cols.forEach((k, j) => { const dist = Math.abs((c.x0 + c.x1) / 2 - (k.x0 + k.x1) / 2); if (dist < d) { d = dist; best = j; } });
-      return best;
-    };
-    // 4) filas de la hoja + unión de líneas de continuación (descripciones en varias líneas)
-    // texto fuera de las tablas (títulos, párrafos): empieza en la columna donde empieza el texto
-    const colOfStart = (c) => {
-      let k = 0;
-      cols.forEach((col, j) => { if (col.x0 <= c.x0 + 4) k = j; });
-      return k;
-    };
-    const rows = [];
-    let prev = null;
-    for (const r of lines) {
-      const arr = Array(cols.length).fill('');
-      const isTable = r.cells.length >= Math.max(2, mode - 1);
-      for (const c of r.cells) { const k = isTable ? colOf(c) : colOfStart(c); arr[k] = arr[k] ? `${arr[k]} ${c.text}` : c.text; }
-      const filled = arr.filter(Boolean).length;
-      const numeric = arr.some((v) => v && typeof parseCell(v).v !== 'string');
-      if (prev && prev.isTable && !isTable && filled <= Math.max(1, cols.length - 2) && !numeric && prev.y - r.y <= prev.size * 1.75) {
-        arr.forEach((v, k) => { if (v) prev.arr[k] = prev.arr[k] ? `${prev.arr[k]} ${v}` : v; });
-        prev.y = r.y;
-        continue;
-      }
-      prev = { arr, isTable, y: r.y, size: r.size };
-      rows.push(prev);
-    }
-    const parsed = rows.map((r) => r.arr.map((v) => (v ? parseCell(v) : null)));
-    // columnas de códigos (códigos postales, referencias…): si alguno empieza por 0, toda la columna es texto
-    for (let k = 0; k < cols.length; k++) {
-      if (!parsed.some((r) => r[k] && /^0\d+$/.test(r[k].text))) continue;
-      parsed.forEach((r) => { if (r[k] && /^\d+$/.test(r[k].text)) r[k] = { v: r[k].text, text: r[k].text }; });
-    }
-    sheets.push({ name: `Página ${i}`, rows: parsed });
-  }
-  return sheets;
 }
 
 /* ───────────── Herramientas ───────────── */
@@ -416,39 +318,36 @@ TOOLS.push(
     desc: 'Extrae las tablas y datos de un PDF a una hoja de Excel.',
     accept: 'pdf', multiple: false, mode: 'files', action: 'Convertir a Excel',
     options: () => `
-      <div class="field"><label class="lbl">Organización</label>
-        ${choice('layout', 'pages', 'Una hoja por página', '', true)}
-        ${choice('layout', 'one', 'Todo en una sola hoja', '')}
+      <div class="field"><label class="lbl">Qué incluir</label>
+        ${choice('content', 'tables', 'Solo las tablas', 'Las líneas de productos, sin direcciones ni textos de la factura', true)}
+        ${choice('content', 'all', 'Todo el texto', 'Las tablas y también el resto de la página')}
       </div>
-      <small class="note">Detecta las columnas aunque estén alineadas a la derecha y une las descripciones de varias líneas. Los números, importes, porcentajes y fechas se convierten en valores de Excel con su formato. Para PDF escaneados, usa antes OCR.</small>`,
+      <div class="field"><label class="lbl">Organización</label>
+        ${choice('layout', 'one', 'Todo en una sola hoja', 'Las tablas iguales de todas las páginas se unen en una', true)}
+        ${choice('layout', 'pages', 'Una hoja por página', '')}
+      </div>
+      <small class="note">Cada columna tiene un solo formato y alineación: importes y cantidades a la derecha, códigos centrados y descripciones a la izquierda. Los números, importes, porcentajes y fechas son valores reales de Excel. Para PDF escaneados, usa antes OCR.</small>`,
     async run({ files, opts, progress }) {
       const f = files[0].file;
       const pdf = await U.pdfJs(await U.bytes(f));
-      let sheets;
+      let pages;
       try {
-        sheets = await pdfTables(pdf, progress);
+        pages = await PdfExcel.extract(pdf, progress);
       } finally {
         pdf.destroy();
       }
-      if (!sheets.some((s) => s.rows.length)) throw new Error('Este PDF no contiene texto (¿es escaneado? Prueba antes con OCR).');
+      if (!pages.some((p) => p.rows.length)) throw new Error('Este PDF no contiene texto (¿es escaneado? Prueba antes con OCR).');
+      let sheets = PdfExcel.assemble(pages, { layout: opts.layout, tablesOnly: opts.content !== 'all' });
+      // si «solo las tablas» no encuentra ninguna, se incluye todo el texto
+      let note = '';
+      if (!sheets.length || !sheets.some((s) => s.blocks.some((b) => b.rows.length))) {
+        sheets = PdfExcel.assemble(pages, { layout: opts.layout, tablesOnly: false });
+        note = 'No se ha encontrado ninguna tabla, así que se ha incluido todo el texto.';
+      }
       progress(1, 'Creando el archivo Excel…');
-      await U.loadScript(LIBS.xlsx);
-      const wb = XLSX.utils.book_new();
-      const addSheet = (name, rows) => {
-        const ws = XLSX.utils.aoa_to_sheet(rows.map((r) => r.map((c) => (c ? c.v : null))), { cellDates: true });
-        // formato de número, moneda, porcentaje o fecha de cada celda
-        rows.forEach((r, R) => r.forEach((c, C) => {
-          const ref = XLSX.utils.encode_cell({ r: R, c: C });
-          if (c && c.z && ws[ref]) ws[ref].z = c.z;
-        }));
-        const n = Math.max(0, ...rows.map((r) => r.length));
-        ws['!cols'] = Array.from({ length: n }, (_, k) => ({ wch: Math.min(60, Math.max(8, ...rows.map((r) => (r[k] ? r[k].text.length : 0) + 2))) }));
-        XLSX.utils.book_append_sheet(wb, ws, name);
-      };
-      if (opts.layout === 'one') addSheet('PDF', sheets.flatMap((s, i) => (i ? [[], ...s.rows] : s.rows)));
-      else sheets.forEach((s) => s.rows.length && addSheet(s.name, s.rows));
-      const out = XLSX.write(wb, { bookType: 'xlsx', type: 'array' });
-      return [{ name: `${U.baseName(f.name)}.xlsx`, blob: new Blob([out], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }) }];
+      const blob = await PdfExcel.toXlsx(sheets);
+      const rows = sheets.reduce((a, s) => a + s.blocks.reduce((b, k) => b + k.rows.filter((r) => r.kind === 'data').length, 0), 0);
+      return { files: [{ name: `${U.baseName(f.name)}.xlsx`, blob }], message: note || `${rows} fila${rows === 1 ? '' : 's'} de tabla en ${sheets.length} hoja${sheets.length === 1 ? '' : 's'}.` };
     },
   },
   {
